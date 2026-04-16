@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import re
 from datetime import datetime, timezone
 
@@ -12,31 +10,43 @@ class NginxParser:
     )
 
     @staticmethod
-    def parse(raw_line: str) -> dict:
+    def parse(raw_line: str, host: str = "unknown") -> dict:
         match = NginxParser._LOG_PATTERN.match(raw_line.strip())
         if not match:
-            raise ValueError(f"Invalid nginx log format: {raw_line[:80]!r}")
+            raise ValueError(f"Invalid nginx log: {raw_line[:80]!r}")
 
         data = match.groupdict()
 
         dt = datetime.strptime(data["time_local"], "%d/%b/%Y:%H:%M:%S %z")
-        utc_dt = dt.astimezone(timezone.utc)
-        timestamp = utc_dt.isoformat().replace("+00:00", "Z")
+        timestamp = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
-        request_parts = data["request"].split()
-        method = request_parts[0] if request_parts else "UNKNOWN"
-        uri = request_parts[1] if len(request_parts) > 1 else "/"
-
-        status_code = int(data["status"])
+        parts = data["request"].split()
+        method = parts[0] if parts else "UNKNOWN"
+        uri = parts[1] if len(parts) > 1 else "/"
 
         return {
             "timestamp": timestamp,
             "source": {"ip": data["ip"]},
             "http": {
-                "request": {"method": method, "uri": uri},
-                "response": {"status_code": status_code},
+                "request": {
+                    "method": method,
+                    "uri": uri,
+                },
+                "response": {
+                    "status_code": int(data["status"]),
+                },
             },
-            "user_agent": {"original": data["user_agent"]},
-            "event": {"category": "web", "action": "access"},
+            "user_agent": {
+                "original": data["user_agent"],
+            },
+            "event": {
+                "category": "web",
+                "action": "access",
+            },
             "_source": "nginx",
+            "meta": {
+                "raw_log": raw_line.strip(),
+                "ingest_source": "nginx",
+                "host": host,
+            },
         }

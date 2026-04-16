@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import hashlib
 import json
 import logging
@@ -8,12 +6,15 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from reports.mitre_mapper import MitreMapper
+
 logger = logging.getLogger(__name__)
+_mitre = MitreMapper()
 
 _SEVERITY_ORDER = {"high": 3, "medium": 2, "low": 1}
 
 
-def _event_fingerprint(event: dict) -> str:
+def _fp(event: dict) -> str:
     key = "|".join([
         event.get("timestamp", ""),
         event.get("source", {}).get("ip", ""),
@@ -23,173 +24,210 @@ def _event_fingerprint(event: dict) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-def _alert_fingerprint(alert: dict) -> str:
-    key = "|".join([
-        alert.get("alert_id", ""),
-        alert.get("rule", ""),
-        alert.get("source_ip", ""),
-    ])
-    return hashlib.sha256(key.encode()).hexdigest()[:12]
-
-
-def _dedup_events(events: list[dict]) -> list[dict]:
+def _dedup(items: list[dict], key_fn) -> list[dict]:
     seen = set()
-    result = []
-    for ev in events:
-        fp = _event_fingerprint(ev)
-        if fp not in seen:
-            seen.add(fp)
-            result.append(ev)
-    return result
+    out = []
+    for item in items:
+        k = key_fn(item)
+        if k not in seen:
+            seen.add(k)
+            out.append(item)
+    return out
 
 
-def _dedup_alerts(alerts: list[dict]) -> list[dict]:
-    seen = set()
-    result = []
-    for al in alerts:
-        fp = _alert_fingerprint(al)
-        if fp not in seen:
-            seen.add(fp)
-            result.append(al)
-    return result
+def _severity(alerts: list[dict], chains: list[dict]) -> str:
+    best = "low"
+    best_score = 0
+
+    for item in alerts + chains:
+        sev = item.get("severity", "low").lower()
+        score = _SEVERITY_ORDER.get(sev, 0)
+        if score > best_score:
+            best, best_score = sev, score
+
+    return best
 
 
-def _calculate_severity(alerts: list[dict]) -> str:
-    max_level = 0
-    result = "low"
-    for alert in alerts:
-        sev = alert.get("severity", "low").lower()
-        level = _SEVERITY_ORDER.get(sev, 0)
-        if level > max_level:
-            max_level = level
-            result = sev
-    return result
-
-
-def _extract_ips(alerts: list[dict], events: list[dict]) -> list[str]:
+def _extract_ips(alerts, events, chains) -> list[str]:
     ips = set()
-    for alert in alerts:
-        ip = alert.get("source_ip", "")
+
+    for a in alerts:
+        if a.get("source_ip"):
+            ips.add(a["source_ip"])
+
+    for e in events:
+        ip = e.get("source", {}).get("ip")
         if ip:
             ips.add(ip)
-    for event in events:
-        ip = event.get("source", {}).get("ip", "")
-        if ip:
-            ips.add(ip)
+
+    for c in chains:
+        if c.get("source_ip"):
+            ips.add(c["source_ip"])
+
     return sorted(ips)
 
 
 def _safe_ts(ts: str) -> datetime:
     try:
         dt = datetime.fromisoformat(ts.rstrip("Z"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     except Exception:
         return datetime.fromtimestamp(0, tz=timezone.utc)
 
 
-def _build_timeline(alerts: list[dict], events: list[dict]) -> list[dict]:
-    entries = []
+def _build_timeline(alerts, events, chains) -> list[dict]:
+    items = []
 
     for alert in alerts:
-        first_ev = (alert.get("events") or [{}])[0]
-        ts = first_ev.get("timestamp", "") or datetime.now(timezone.utc).isoformat()
-        entries.append({
+        ev = (alert.get("events") or [{}])[0]
+        ts = ev.get("timestamp") or datetime.now(timezone.utc).isoformat()
+        items.append({
             "timestamp": ts,
-            "_sort_key": _safe_ts(ts),
+            "_sk": _safe_ts(ts),
             "type": "alert",
             "source_ip": alert.get("source_ip", ""),
-            "rule": alert.get("rule", "unknown"),
-            "severity": alert.get("severity", "unknown"),
-            "alert_id": alert.get("alert_id", ""),
+            "rule": alert.get("rule", ""),
+            "severity": alert.get("severity", ""),
         })
 
-    for event in events:
-        ts = event.get("timestamp", "")
-        entries.append({
+    for ev in events:
+        ts = ev.get("timestamp", "")
+        items.append({
             "timestamp": ts,
-            "_sort_key": _safe_ts(ts),
+            "_sk": _safe_ts(ts),
             "type": "event",
-            "source_ip": event.get("source", {}).get("ip", ""),
-            "action": event.get("event", {}).get("action", "unknown"),
-            "category": event.get("event", {}).get("category", "unknown"),
+            "source_ip": ev.get("source", {}).get("ip", ""),
+            "action": ev.get("event", {}).get("action", ""),
+            "category": ev.get("event", {}).get("category", ""),
         })
 
-    entries.sort(key=lambda x: x["_sort_key"])
-    for e in entries:
-        e.pop("_sort_key", None)
+    for ch in chains:
+        ts = ch.get("first_seen", "")
+        items.append({
+            "timestamp": ts,
+            "_sk": _safe_ts(ts),
+            "type": "attack_chain",
+            "source_ip": ch.get("source_ip", ""),
+            "chain_type": ch.get("chain_type", ""),
+            "stages": ch.get("stages", []),
+        })
 
-    return entries
+    items.sort(key=lambda x: x["_sk"])
+    for i in items:
+        i.pop("_sk", None)
+
+    return items
 
 
-def _dominant_attack(alerts: list[dict]) -> str | None:
-    if not alerts:
-        return None
-    return Counter(a.get("rule", "unknown") for a in alerts).most_common(1)[0][0]
+def _attack_stage(alerts: list[dict], chains: list[dict]) -> str:
+    priority = {"exploitation": 3, "initial_access": 2, "recon": 1, "unknown": 0}
+
+    best = "unknown"
+    best_p = 0
+
+    for alert in alerts:
+        m = _mitre.map_alert(alert.get("rule", ""))
+        stage = m.get("attack_stage", "unknown")
+        p = priority.get(stage, 0)
+        if p > best_p:
+            best, best_p = stage, p
+
+    for ch in chains:
+        m = _mitre.map_chain(ch.get("chain_type", ""))
+        stage = m.get("attack_stage", "unknown")
+        p = priority.get(stage, 0)
+        if p > best_p:
+            best, best_p = stage, p
+
+    return best
+
+
+def _recommendations(alerts: list[dict], chains: list[dict]) -> list[str]:
+    out = []
+    seen = set()
+
+    for a in alerts:
+        for r in _mitre.map_alert(a.get("rule", "")).get("recommendations", []):
+            if r not in seen:
+                seen.add(r)
+                out.append(r)
+
+    for c in chains:
+        for r in _mitre.map_chain(c.get("chain_type", "")).get("recommendations", []):
+            if r not in seen:
+                seen.add(r)
+                out.append(r)
+
+    return out
 
 
 class IncidentBuilder:
-    def build_incident(self, alerts: list[dict], events: list[dict]) -> dict[str, Any]:
+    def build_incident(self, alerts, events, chains=None) -> dict[str, Any]:
         try:
-            return self._build(alerts, events)
+            return self._build(alerts, events, chains or [])
         except Exception as exc:
             logger.error("IncidentBuilder failed: %s", exc)
             return self._empty()
 
-    def _build(self, alerts: list[dict], events: list[dict]) -> dict[str, Any]:
-        if not isinstance(alerts, list):
-            alerts = []
-        if not isinstance(events, list):
-            events = []
+    def _build(self, alerts, events, chains):
+        alerts = _dedup(alerts or [], lambda a: a.get("alert_id", ""))
+        events = _dedup(events or [], _fp)
+        chains = chains or []
 
-        alerts = _dedup_alerts(alerts)
-        events = _dedup_events(events)
+        sev = _severity(alerts, chains)
+        ips = _extract_ips(alerts, events, chains)
+        timeline = _build_timeline(alerts, events, chains)
 
-        severity = _calculate_severity(alerts)
-        ips = _extract_ips(alerts, events)
-        timeline = _build_timeline(alerts, events)
-        dominant = _dominant_attack(alerts)
-
-        ip_str = ", ".join(ips[:5])
-        if len(ips) > 5:
-            ip_str += f" (+{len(ips) - 5} more)"
-
-        attack_str = f" Primary: {dominant}." if dominant else ""
-
-        summary = (
-            f"{severity.upper()} incident — {len(ips)} IP(s) ({ip_str}). "
-            f"{len(alerts)} alert(s), {len(events)} event(s).{attack_str}"
+        dominant = (
+            Counter(a.get("rule", "") for a in alerts).most_common(1)[0][0]
+            if alerts else None
         )
 
-        return {
+        stage = _attack_stage(alerts, chains)
+        recs = _recommendations(alerts, chains)
+
+        summary = (
+            f"{sev.upper()} | stage={stage} | {len(ips)} IP(s) | "
+            f"{len(alerts)} alert(s) | {len(events)} event(s)"
+            + (f" | primary={dominant}" if dominant else "")
+        )
+
+        incident = {
             "incident_id": str(uuid.uuid4()),
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "severity": severity,
+            "severity": sev,
+            "attack_stage": stage,
             "summary": summary,
             "affected_ips": ips,
             "alert_count": len(alerts),
             "event_count": len(events),
             "dominant_attack_type": dominant,
+            "recommendations": recs,
             "timeline": timeline,
             "alerts": alerts,
-            "metadata": {"system": "LogAnalyzerSOC", "version": "1.0"},
+            "attack_chains": chains,
+            "metadata": {"system": "LogAnalyzerSOC", "version": "2.0"},
         }
 
-    @staticmethod
-    def _empty() -> dict[str, Any]:
+        return _mitre.enrich_incident(incident)
+
+    def _empty(self) -> dict[str, Any]:
         return {
             "incident_id": str(uuid.uuid4()),
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "severity": "low",
-            "summary": "Incident build failed — check pipeline logs.",
+            "attack_stage": "unknown",
+            "summary": "Build failed.",
             "affected_ips": [],
             "alert_count": 0,
             "event_count": 0,
             "dominant_attack_type": None,
+            "recommendations": [],
             "timeline": [],
             "alerts": [],
-            "metadata": {"system": "LogAnalyzerSOC", "version": "1.0"},
+            "attack_chains": [],
+            "mitre": [],
+            "metadata": {"system": "LogAnalyzerSOC", "version": "2.0"},
         }
 
     def save_to_file(self, incident: dict, path: str) -> bool:
@@ -199,5 +237,5 @@ class IncidentBuilder:
             logger.info("Incident saved: %s", path)
             return True
         except Exception as exc:
-            logger.error("Failed to save incident to %s: %s", path, exc)
+            logger.error("save_to_file failed: %s", exc)
             return False

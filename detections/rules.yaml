@@ -1,0 +1,63 @@
+rules:
+
+  - name: brute_force
+    severity: high
+    group_by: source.ip
+    condition:
+      count: 8
+      filters:
+        - field: event.action
+          op: in
+          value: ["login_failed", "invalid_user"]
+    risk_score: 0
+
+  - name: brute_force_low_volume_high_risk
+    severity: high
+    group_by: source.ip
+    condition:
+      count: 3
+      filters:
+        - field: event.action
+          op: in
+          value: ["login_failed", "invalid_user"]
+    risk_score: 70
+
+  - name: web_scanning
+    severity: medium
+    group_by: source.ip
+    condition:
+      count: 5
+      filters:
+        - field: http.response.status_code
+          op: in
+          value: [404, 403, 400, 410]
+    risk_score: 0
+    unique_uri_threshold: 5
+
+  - name: anomalous_foreign_auth
+    severity: high
+    group_by: source.ip
+    condition:
+      count: 3
+      filters:
+        - field: event.category
+          op: eq
+          value: auth
+        - field: event.action
+          op: in
+          value: ["login_failed", "invalid_user"]
+        - field: threat.is_internal
+          op: eq
+          value: false
+    risk_score: 40
+
+  - name: high_risk_external_access
+    severity: medium
+    group_by: source.ip
+    condition:
+      count: 1
+      filters:
+        - field: threat.is_internal
+          op: eq
+          value: false
+    risk_score: 85

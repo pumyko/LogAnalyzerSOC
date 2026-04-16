@@ -1,16 +1,19 @@
+#!/usr/bin/env python3
+
 import ipaddress
 from pathlib import Path
+from typing import Optional
 
 try:
     import geoip2.database
-    import geoip2.errors
     _GEOIP2_AVAILABLE = True
 except ImportError:
     _GEOIP2_AVAILABLE = False
 
-_GEOIP_DB_PATH = Path("/configs/geoip/GeoLite2-City.mmdb")
 
-_PRIVATE_NETWORKS = [
+GEOIP_DB_PATH = Path("/configs/geoip/GeoLite2-City.mmdb")
+
+_INTERNAL_NETWORKS = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
@@ -20,101 +23,138 @@ _PRIVATE_NETWORKS = [
     ipaddress.ip_network("fc00::/7"),
 ]
 
+_ALLOWLIST: set[str] = set()
 
-def _is_private(ip: str) -> bool:
+
+def _is_internal(ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip)
-        return any(addr in net for net in _PRIVATE_NETWORKS)
-    except ValueError:
+        return any(addr in net for net in _INTERNAL_NETWORKS)
+    except Exception:
         return False
 
 
-def _compute_risk_score(is_internal: bool, country: str, action: str) -> int:
-    if is_internal:
-        return 10
+def _is_allowlisted(ip: str) -> bool:
+    return ip in _ALLOWLIST
 
-    score = 40
 
-    high_risk_actions = {"login_failed", "invalid_user", "brute_force"}
-    if action in high_risk_actions:
-        score += 40
+def _safe_str(value: object, fallback: str = "unknown") -> str:
+    return str(value) if value else fallback
 
-    if not country or country == "unknown":
+
+def _compute_risk(
+    *,
+    is_internal: bool,
+    is_allowlisted: bool,
+    country: str,
+    action: str,
+    status_code: int,
+) -> int:
+    if is_allowlisted:
+        return 0
+
+    score = 10 if is_internal else 40
+
+    if country in {"unknown", ""}:
+        score += 15
+
+    if action in {"login_failed", "invalid_user"}:
+        score += 30
+
+    if status_code in {401, 403}:
         score += 20
+    elif status_code == 404:
+        score += 10
 
     return min(score, 100)
 
 
 class Enricher:
-    def __init__(self, db_path: str | Path = _GEOIP_DB_PATH) -> None:
-        self._reader = None
+    def __init__(self, db_path: Path = GEOIP_DB_PATH) -> None:
+        self._reader: Optional[object] = None
 
-        if _GEOIP2_AVAILABLE and Path(db_path).exists():
+        if _GEOIP2_AVAILABLE and db_path.exists():
             try:
                 self._reader = geoip2.database.Reader(str(db_path))
             except Exception:
-                pass
+                self._reader = None
 
-    def enrich(self, ecs_event: dict) -> dict:
-        try:
-            return self._enrich(ecs_event)
-        except Exception:
-            return self._attach_fallback(ecs_event)
+    def _lookup_geo(self, ip: str) -> tuple[str, str, str]:
+        if not ip:
+            return "unknown", "unknown", "unknown"
 
-    def _enrich(self, event: dict) -> dict:
-        enriched = {**event}
+        if _is_internal(ip):
+            return "internal", "internal", "internal"
 
-        ip = enriched.get("source", {}).get("ip", "")
-        action = enriched.get("event", {}).get("action", "")
-
-        is_internal = _is_private(ip)
-        country, city, asn = self._geo_lookup(ip)
-        risk_score = _compute_risk_score(is_internal, country, action)
-
-        enriched["network"] = {
-            "geo": {
-                "country": country,
-                "city": city,
-            },
-            "asn": asn,
-        }
-
-        enriched["threat"] = {
-            "is_internal": is_internal,
-            "risk_score": risk_score,
-        }
-
-        return enriched
-
-    def _geo_lookup(self, ip: str) -> tuple[str, str, str]:
-        if not ip or _is_private(ip) or self._reader is None:
-            return ("internal" if _is_private(ip) else "unknown", "unknown", "unknown")
+        if not self._reader:
+            return "unknown", "unknown", "unknown"
 
         try:
-            record = self._reader.city(ip)
-            country = record.country.name or "unknown"
-            city = record.city.name or "unknown"
-            asn = str(record.traits.autonomous_system_number or "unknown")
-            return country, city, asn
+            r = self._reader.city(ip)
+            return (
+                _safe_str(r.country.name),
+                _safe_str(r.city.name),
+                "unknown",
+            )
         except Exception:
             return "unknown", "unknown", "unknown"
 
+    def enrich(self, ecs_event: dict) -> dict:
+        if not isinstance(ecs_event, dict):
+            return self._fallback()
+
+        event = dict(ecs_event)
+
+        ip = str(event.get("source", {}).get("ip", ""))
+        action = str(event.get("event", {}).get("action", "unknown"))
+        status_code = int(
+            event.get("http", {}).get("response", {}).get("status_code", 0) or 0
+        )
+
+        is_internal = _is_internal(ip)
+        is_allowlisted = _is_allowlisted(ip)
+
+        country, city, asn = self._lookup_geo(ip)
+
+        risk = _compute_risk(
+            is_internal=is_internal,
+            is_allowlisted=is_allowlisted,
+            country=country,
+            action=action,
+            status_code=status_code,
+        )
+
+        event["network"] = {
+            "geo": {"country": country, "city": city},
+            "asn": asn,
+        }
+
+        event["threat"] = {
+            "is_internal": is_internal,
+            "is_allowlisted": is_allowlisted,
+            "risk_score": risk,
+        }
+
+        return event
+
     @staticmethod
-    def _attach_fallback(event: dict) -> dict:
-        fallback = {**event}
-        fallback["network"] = {
-            "geo": {"country": "unknown", "city": "unknown"},
-            "asn": "unknown",
+    def _fallback() -> dict:
+        return {
+            "network": {
+                "geo": {"country": "unknown", "city": "unknown"},
+                "asn": "unknown",
+            },
+            "threat": {
+                "is_internal": False,
+                "is_allowlisted": False,
+                "risk_score": 0,
+            },
         }
-        fallback["threat"] = {
-            "is_internal": False,
-            "risk_score": 0,
-        }
-        return fallback
 
     def close(self) -> None:
         if self._reader:
             self._reader.close()
+            self._reader = None
 
     def __enter__(self):
         return self

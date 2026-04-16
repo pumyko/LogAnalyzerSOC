@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
-
+import logging
 import re
 from datetime import datetime, timezone
 
+logger = logging.getLogger(__name__)
 
 _VALID_CATEGORIES = {"web", "auth", "system"}
-
 _SOURCE_CATEGORY_MAP = {
     "nginx": "web",
     "auth": "auth",
@@ -21,61 +20,63 @@ def _to_snake_case(value: str) -> str:
     return _SNAKE_CASE_RE.sub("_", lowered).strip("_") or "unknown"
 
 
-def _to_utc_iso8601(raw: object) -> str:
+def _to_utc_iso8601(raw: object) -> str | None:
     if isinstance(raw, str) and raw:
         try:
-            ts = raw.rstrip("Z")
-            dt = datetime.fromisoformat(ts)
+            dt = datetime.fromisoformat(raw.rstrip("Z"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         except ValueError:
             pass
-
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return None
 
 
 class Normalizer:
-    """ECS normalization layer."""
-
-    def normalize(self, parsed_dict: dict) -> dict:
+    def normalize(self, parsed_dict: dict) -> dict | None:
         try:
             return self._normalize(parsed_dict)
-        except Exception:
-            return self._safe_fallback()
+        except Exception as exc:
+            logger.warning("Normalizer error: %s", exc)
+            return None
 
-    def _normalize(self, raw: dict) -> dict:
+    def _normalize(self, raw: dict) -> dict | None:
         if not isinstance(raw, dict):
-            return self._safe_fallback()
+            return None
 
         timestamp = _to_utc_iso8601(raw.get("timestamp", ""))
+        if not timestamp:
+            return None
 
-        source_ip = str(raw.get("source", {}).get("ip", "") or "")
+        source_ip = raw.get("source", {}).get("ip") or ""
+        if not source_ip:
+            return None
 
-        http_raw = raw.get("http", {}) or {}
-        request_raw = http_raw.get("request", {}) or {}
-        response_raw = http_raw.get("response", {}) or {}
+        http = raw.get("http", {}) or {}
+        req = http.get("request", {}) or {}
+        resp = http.get("response", {}) or {}
 
-        method = str(request_raw.get("method", "") or "").upper()
-        uri = str(request_raw.get("uri", "/") or "/")
+        method = (req.get("method") or "UNKNOWN").upper()
+        uri = req.get("uri") or "/"
 
         try:
-            status_code = int(response_raw.get("status_code", 0) or 0)
+            status_code = int(resp.get("status_code") or 0)
         except (TypeError, ValueError):
             status_code = 0
 
-        user_agent = str(raw.get("user_agent", {}).get("original", "") or "")
+        user_agent = raw.get("user_agent", {}).get("original", "") or ""
         event = raw.get("event", {}) or {}
 
         category = self._resolve_category(
-            event_category=event.get("category"),
-            source_hint=raw.get("_source"),
-            user_agent=user_agent,
+            event.get("category"),
+            raw.get("_source"),
+            user_agent,
         )
 
-        action = _to_snake_case(str(event.get("action", ""))) if event.get("action") else "unknown"
+        action_raw = event.get("action") or ""
+        action = _to_snake_case(action_raw) if action_raw else "unknown"
 
-        return {
+        result = {
             "timestamp": timestamp,
             "source": {"ip": source_ip},
             "http": {
@@ -83,47 +84,27 @@ class Normalizer:
                 "response": {"status_code": status_code},
             },
             "user_agent": {"original": user_agent},
-            "event": {
-                "category": category,
-                "action": action,
-            },
+            "event": {"category": category, "action": action},
         }
 
+        if isinstance(raw.get("meta"), dict):
+            result["meta"] = raw["meta"]
+
+        return result
+
     def _resolve_category(self, event_category, source_hint, user_agent: str) -> str:
-        # 1. trusted parser category
         if isinstance(event_category, str):
             cat = event_category.lower().strip()
             if cat in _VALID_CATEGORIES:
                 return cat
 
-        # 2. ingestion source hint
-        hint = str(source_hint or "").lower().strip()
-        if hint in _SOURCE_CATEGORY_MAP:
-            return _SOURCE_CATEGORY_MAP[hint]
+        hint = (source_hint or "").lower().strip()
 
-        for k, v in _SOURCE_CATEGORY_MAP.items():
-            if k in hint:
-                return v
+        for key, value in _SOURCE_CATEGORY_MAP.items():
+            if key in hint:
+                return value
 
-        # 3. auth system hint
         if user_agent.lower() in {"sshd", "auth"}:
             return "auth"
 
-        # 4. safe default (НЕ system по умолчанию агрессивно)
         return "web"
-
-    @staticmethod
-    def _safe_fallback() -> dict:
-        return {
-            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "source": {"ip": ""},
-            "http": {
-                "request": {"method": "", "uri": "/"},
-                "response": {"status_code": 0},
-            },
-            "user_agent": {"original": ""},
-            "event": {
-                "category": "web",
-                "action": "parse_error",
-            },
-        }
